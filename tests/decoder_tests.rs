@@ -168,6 +168,109 @@ fn an_invalid_window_log_is_rejected_at_construction() {
     }
 }
 
+// Checks that exactly the byte cap succeeds across two output vectors.
+#[test]
+fn exact_output_limit_allows_frame_completion() {
+    let (frame, second_block) = two_block_frame();
+    let mut decoder = Decoder::with_window_log_max(11, None)
+        .expect("set window limit")
+        .with_output_limit(512)
+        .expect("set output limit");
+    let mut first_output = b"prefix".to_vec();
+    decoder
+        .push(&frame[..second_block], &mut first_output)
+        .expect("decode first block");
+    assert_eq!(&first_output[..6], b"prefix");
+    assert_eq!(&first_output[6..], &[b'a'; 256]);
+
+    let mut second_output = Vec::new();
+    decoder
+        .push(&frame[second_block..], &mut second_output)
+        .expect("decode last block at the limit");
+    decoder
+        .finish(&mut second_output)
+        .expect("finish at the limit");
+    assert_eq!(second_output, [b'b'; 256]);
+}
+
+// Checks that replacing the output vector cannot bypass the cap and that the failed decoder cannot retry.
+#[test]
+fn one_byte_over_the_output_limit_rejects_the_batch_and_retires_the_decoder() {
+    let (frame, second_block) = two_block_frame();
+    let mut decoder = Decoder::new()
+        .expect("allocate decoder")
+        .with_output_limit(511)
+        .expect("set output limit");
+    let mut first_output = Vec::new();
+    decoder
+        .push(&frame[..second_block], &mut first_output)
+        .expect("decode first block within the limit");
+    assert_eq!(first_output, [b'a'; 256]);
+
+    let mut second_output = b"prefix".to_vec();
+    assert!(matches!(
+        decoder.push(&frame[second_block..], &mut second_output),
+        Err(DecodeError::OutputLimitExceeded { limit: 511 })
+    ));
+    assert_eq!(second_output, b"prefix");
+    assert!(matches!(
+        decoder.push(&frame[second_block..], &mut second_output),
+        Err(DecodeError::ContextUnavailable)
+    ));
+}
+
+// Checks that a newly set cap includes bytes already delivered for the frame.
+#[test]
+fn setting_an_output_limit_counts_earlier_output() {
+    let (frame, second_block) = two_block_frame();
+    let mut decoder = Decoder::new().expect("allocate decoder");
+    let mut output = Vec::new();
+    decoder
+        .push(&frame[..second_block], &mut output)
+        .expect("decode first block before setting the cap");
+    output.clear();
+    assert!(matches!(
+        decoder.with_output_limit(255),
+        Err(DecodeError::OutputLimitExceeded { limit: 255 })
+    ));
+}
+
+// Checks that a zero output cap allows an empty frame and rejects a nonempty one.
+#[test]
+fn zero_output_limit_allows_only_empty_output() {
+    let mut empty = Decoder::new()
+        .expect("allocate decoder")
+        .with_output_limit(0)
+        .expect("set zero output limit");
+    let mut output = Vec::new();
+    empty
+        .push(&encode(&[]), &mut output)
+        .expect("decode empty frame");
+    empty.finish(&mut output).expect("finish empty frame");
+
+    let mut nonempty = Decoder::new()
+        .expect("allocate decoder")
+        .with_output_limit(0)
+        .expect("set zero output limit");
+    assert!(matches!(
+        nonempty.push(&encode(b"a"), &mut output),
+        Err(DecodeError::OutputLimitExceeded { limit: 0 })
+    ));
+    assert!(output.is_empty());
+}
+
+fn two_block_frame() -> (Vec<u8>, usize) {
+    // 2 KiB window and 512-byte content size (stored as 512 minus 256).
+    let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x40, 0x08, 0x00, 0x01];
+    // Two 256-byte raw blocks let each push deliver a known amount of output.
+    frame.extend_from_slice(&[0x00, 0x08, 0x00]);
+    frame.extend_from_slice(&[b'a'; 256]);
+    let second_block = frame.len();
+    frame.extend_from_slice(&[0x01, 0x08, 0x00]);
+    frame.extend_from_slice(&[b'b'; 256]);
+    (frame, second_block)
+}
+
 fn frame_with_two_kib_window() -> (Vec<u8>, [u8; 256]) {
     let input = [b'a'; 256];
     // Magic, descriptor for a two-byte content size, 2 KiB window, and content

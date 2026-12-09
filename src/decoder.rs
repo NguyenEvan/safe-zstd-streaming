@@ -13,6 +13,7 @@ const FRAME_MAGIC_SIZE: usize = 4;
 pub struct Decoder {
     state: DecoderState,
     split_first_input: bool,
+    output_budget: OutputBudget,
 }
 
 enum DecoderState {
@@ -33,6 +34,7 @@ impl Decoder {
         Ok(Self {
             state: DecoderState::Reading(DecompressionContext::new()?),
             split_first_input: false,
+            output_budget: OutputBudget::new(),
         })
     }
 
@@ -50,6 +52,7 @@ impl Decoder {
         Ok(Self {
             state: DecoderState::Reading(context),
             split_first_input: false,
+            output_budget: OutputBudget::new(),
         })
     }
 
@@ -87,16 +90,35 @@ impl Decoder {
         Ok(Self {
             state: DecoderState::Reading(context),
             split_first_input: true,
+            output_budget: OutputBudget::new(),
         })
+    }
+
+    /// Sets a cap on the total decoded bytes appended for this frame.
+    ///
+    /// Bytes appended before setting the cap count toward it. A cap of zero
+    /// permits a frame that decodes to zero bytes.
+    ///
+    /// # Errors
+    /// Returns [`DecodeError::OutputLimitExceeded`] if the decoder has already
+    /// appended more than `max_bytes`, or [`DecodeError::ContextUnavailable`]
+    /// after an earlier decoding error. An error consumes the decoder.
+    pub fn with_output_limit(mut self, max_bytes: u64) -> Result<Self, DecodeError> {
+        if matches!(self.state, DecoderState::Unavailable) {
+            return Err(DecodeError::ContextUnavailable);
+        }
+        OutputBudget::check_limit(self.output_budget.written, Some(max_bytes))?;
+        self.output_budget.limit = Some(max_bytes);
+        Ok(self)
     }
 
     /// Feeds a compressed chunk and appends the decoded bytes available so far.
     /// An empty chunk leaves the decoding state as it was.
     ///
     /// # Errors
-    /// Returns an error for a window above the limit, trailing bytes, a native
-    /// decoding failure, or an unavailable decoder. Start again with a fresh
-    /// decoder after an error.
+    /// Returns an error for exceeding a limit, trailing bytes, a native decoding
+    /// failure, or an unavailable decoder. Start again with a fresh decoder
+    /// after an error.
     /// Bytes decoded before the error remain in `output`.
     pub fn push(&mut self, mut input: &[u8], output: &mut Vec<u8>) -> Result<(), DecodeError> {
         if input.is_empty() {
@@ -117,13 +139,15 @@ impl Decoder {
             // Completing the header in a later native call forces the buffered
             // path, where Zstd checks its configured window limit.
             let (prefix, rest) = input.split_at(FRAME_MAGIC_SIZE);
-            if let FrameProgress::Complete = decode_available(&mut context, prefix, output)? {
+            if let FrameProgress::Complete =
+                decode_available(&mut context, prefix, output, &mut self.output_budget)?
+            {
                 return Err(DecodeError::TrailingData);
             }
             input = rest;
         }
 
-        self.state = match decode_available(&mut context, input, output)? {
+        self.state = match decode_available(&mut context, input, output, &mut self.output_budget)? {
             FrameProgress::NeedsInput => DecoderState::Reading(context),
             FrameProgress::Complete => DecoderState::Complete,
         };
@@ -135,11 +159,12 @@ impl Decoder {
     ///
     /// # Errors
     /// Returns [`DecodeError::TruncatedFrame`] if the frame still needs input
-    /// after draining. An unavailable decoder or native error also returns an error.
-    pub fn finish(self, output: &mut Vec<u8>) -> Result<(), DecodeError> {
+    /// after draining. It also returns an error if the output cap is exceeded,
+    /// Zstd reports an error, or the decoder is unavailable.
+    pub fn finish(mut self, output: &mut Vec<u8>) -> Result<(), DecodeError> {
         match self.state {
             DecoderState::Reading(mut context) => {
-                match decode_available(&mut context, &[], output)? {
+                match decode_available(&mut context, &[], output, &mut self.output_budget)? {
                     FrameProgress::NeedsInput => Err(DecodeError::TruncatedFrame),
                     FrameProgress::Complete => Ok(()),
                 }
@@ -147,6 +172,40 @@ impl Decoder {
             DecoderState::Complete => Ok(()),
             DecoderState::Unavailable => Err(DecodeError::ContextUnavailable),
         }
+    }
+}
+
+struct OutputBudget {
+    // An unlimited decoder can write more than a u64 can count across batches.
+    written: Option<u64>,
+    limit: Option<u64>,
+}
+
+impl OutputBudget {
+    fn new() -> Self {
+        Self {
+            written: Some(0),
+            limit: None,
+        }
+    }
+
+    fn check_limit(written: Option<u64>, limit: Option<u64>) -> Result<(), DecodeError> {
+        if let Some(limit) = limit
+            && written.is_none_or(|written| written > limit)
+        {
+            return Err(DecodeError::OutputLimitExceeded { limit });
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, batch: &[u8], output: &mut Vec<u8>) -> Result<(), DecodeError> {
+        let new_total = self
+            .written
+            .and_then(|written| written.checked_add(batch.len() as u64));
+        Self::check_limit(new_total, self.limit)?;
+        output.extend_from_slice(batch);
+        self.written = new_total;
+        Ok(())
     }
 }
 
@@ -175,11 +234,12 @@ fn decode_available(
     context: &mut DecompressionContext,
     mut input: &[u8],
     output: &mut Vec<u8>,
+    output_budget: &mut OutputBudget,
 ) -> Result<FrameProgress, DecodeError> {
     let mut scratch = [0; OUTPUT_BUFFER_SIZE];
     loop {
         let progress = decompress_step(context, input, &mut scratch)?;
-        output.extend_from_slice(&scratch[..progress.written]);
+        output_budget.append(&scratch[..progress.written], output)?;
         input = &input[progress.consumed..];
 
         if progress.complete {
@@ -262,6 +322,8 @@ pub enum DecodeError {
     Zstd(usize),
     /// Zstd rejected the frame's history window as too large.
     WindowTooLarge,
+    /// The frame would exceed its total decoded output limit.
+    OutputLimitExceeded { limit: u64 },
     /// Input ended before a complete frame was decoded.
     TruncatedFrame,
     /// Bytes followed the decoder's single frame.
@@ -276,6 +338,9 @@ impl fmt::Display for DecodeError {
             Self::ContextUnavailable => f.write_str("the decoder context is unavailable"),
             Self::Zstd(code) => write!(f, "Zstd streaming decompression failed (code {code})"),
             Self::WindowTooLarge => f.write_str("the Zstd frame's history window is too large"),
+            Self::OutputLimitExceeded { limit } => {
+                write!(f, "decoded output exceeds the {limit}-byte limit")
+            }
             Self::TruncatedFrame => f.write_str("input ended before the Zstd frame was complete"),
             Self::TrailingData => f.write_str("input contains bytes after the Zstd frame"),
             Self::InvalidProgress => f.write_str("Zstd reported invalid streaming progress"),
