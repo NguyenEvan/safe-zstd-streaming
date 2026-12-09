@@ -1,0 +1,15 @@
+[package]
+name = "zstd-streaming-verification"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+vstd = "=0.0.0-2026-10-25-0158"
+
+[[test]]
+name = "rust_checks"
+path = "rust_checks.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

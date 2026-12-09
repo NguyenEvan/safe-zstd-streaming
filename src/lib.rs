@@ -1,6 +1,8 @@
 //! A safe Rust interface to selected streaming operations in the Zstd C library.
 
+mod buffers;
 mod context;
+mod context_slot;
 pub use context::{
     CompressionDictionary, ContextAllocationError, DecodeError, Decoder, DictionaryError,
     EncodeError, Encoder, WindowLimitError,

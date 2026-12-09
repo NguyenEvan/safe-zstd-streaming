@@ -1,5 +1,7 @@
 use super::dictionary::check_setup_result;
 use super::{CompressionContext, CompressionDictionary, ContextAllocationError, DictionaryError};
+use crate::buffers::BufferRanges;
+use crate::context_slot::run_chunk;
 use crate::ffi;
 use std::{error::Error, fmt, ptr};
 
@@ -55,26 +57,37 @@ impl<D> Encoder<D> {
     /// # Errors
     /// An error retires the context. Bytes already appended may be part of an
     /// incomplete frame.
-    pub fn push(&mut self, mut input: &[u8], output: &mut Vec<u8>) -> Result<(), EncodeError> {
-        let mut context = self.context.take().ok_or(EncodeError::ContextUnavailable)?;
-        let mut scratch = [0; OUTPUT_BUFFER_SIZE];
+    pub fn push(&mut self, input: &[u8], output: &mut Vec<u8>) -> Result<(), EncodeError> {
+        self.push_with_scratch(input, output, &mut [0; OUTPUT_BUFFER_SIZE])
+    }
 
-        while !input.is_empty() {
-            let progress = compress_step(
-                &mut context,
-                input,
-                &mut scratch,
-                ffi::ZSTD_EndDirective_ZSTD_e_continue,
-            )?;
-            if progress.consumed == 0 && progress.written == 0 {
-                return Err(EncodeError::InvalidProgress);
-            }
-            output.extend_from_slice(&scratch[..progress.written]);
-            input = &input[progress.consumed..];
-        }
-
-        self.context = Some(context);
-        Ok(())
+    fn push_with_scratch(
+        &mut self,
+        mut input: &[u8],
+        output: &mut Vec<u8>,
+        scratch: &mut [u8],
+    ) -> Result<(), EncodeError> {
+        run_chunk(
+            &mut self.context,
+            EncodeError::ContextUnavailable,
+            |mut context| {
+                while !input.is_empty() {
+                    let progress = compress_step(
+                        &mut context,
+                        input,
+                        scratch,
+                        ffi::ZSTD_EndDirective_ZSTD_e_continue,
+                    )?;
+                    let written = &scratch[progress.buffers.written_output];
+                    if progress.buffers.remaining_input.start == 0 && written.is_empty() {
+                        return Err(EncodeError::InvalidProgress);
+                    }
+                    output.extend_from_slice(written);
+                    input = &input[progress.buffers.remaining_input];
+                }
+                Ok(context)
+            },
+        )
     }
 
     /// Appends all remaining bytes, completes the frame, and consumes the encoder.
@@ -83,21 +96,29 @@ impl<D> Encoder<D> {
     /// Returns an error if the context is unavailable or Zstd cannot finish the
     /// frame. Bytes already appended may be part of an incomplete frame.
     pub fn finish(self, output: &mut Vec<u8>) -> Result<(), EncodeError> {
+        self.finish_with_scratch(output, &mut [0; OUTPUT_BUFFER_SIZE])
+    }
+
+    fn finish_with_scratch(
+        self,
+        output: &mut Vec<u8>,
+        scratch: &mut [u8],
+    ) -> Result<(), EncodeError> {
         let mut context = self.context.ok_or(EncodeError::ContextUnavailable)?;
-        let mut scratch = [0; OUTPUT_BUFFER_SIZE];
 
         loop {
             let progress = compress_step(
                 &mut context,
                 &[],
-                &mut scratch,
+                scratch,
                 ffi::ZSTD_EndDirective_ZSTD_e_end,
             )?;
-            output.extend_from_slice(&scratch[..progress.written]);
+            let written = &scratch[progress.buffers.written_output];
+            output.extend_from_slice(written);
             if progress.pending == 0 {
                 return Ok(());
             }
-            if progress.written == 0 {
+            if written.is_empty() {
                 return Err(EncodeError::InvalidProgress);
             }
         }
@@ -105,17 +126,17 @@ impl<D> Encoder<D> {
 }
 
 struct Progress {
-    consumed: usize,
-    written: usize,
+    buffers: BufferRanges,
     pending: usize,
 }
 
 fn compress_step<D>(
     context: &mut CompressionContext<D>,
     input: &[u8],
-    output: &mut [u8; OUTPUT_BUFFER_SIZE],
+    output: &mut [u8],
     directive: ffi::ZSTD_EndDirective,
 ) -> Result<Progress, EncodeError> {
+    assert!(!output.is_empty(), "compression scratch buffer is empty");
     let mut source = ffi::ZSTD_inBuffer {
         src: if input.is_empty() {
             ptr::null()
@@ -149,14 +170,9 @@ fn compress_step<D>(
     if unsafe { ffi::ZSTD_isError(pending) } != 0 {
         return Err(EncodeError::Zstd(pending));
     }
-    if source.pos > input.len() || destination.pos > output.len() {
-        return Err(EncodeError::InvalidProgress);
-    }
-    Ok(Progress {
-        consumed: source.pos,
-        written: destination.pos,
-        pending,
-    })
+    let buffers = BufferRanges::checked(input.len(), source.pos, output.len(), destination.pos)
+        .ok_or(EncodeError::InvalidProgress)?;
+    Ok(Progress { buffers, pending })
 }
 
 /// An error while writing a Zstd frame.

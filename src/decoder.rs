@@ -1,5 +1,7 @@
 use super::dictionary::check_setup_result;
 use super::{ContextAllocationError, DecompressionContext, DictionaryError};
+use crate::buffers::BufferRanges;
+use crate::context_slot::run_chunk;
 use crate::ffi;
 use std::{error::Error, fmt, mem, ptr};
 
@@ -11,18 +13,15 @@ const FRAME_MAGIC_SIZE: usize = 4;
 /// Call [`Self::finish`] at EOF to check that the entire frame was received.
 /// Each method appends decoded bytes to the caller's output vector.
 pub struct Decoder {
-    state: DecoderState,
+    // None means that a chunk is in progress or an error retired the decoder.
+    state: Option<DecoderState>,
     split_first_input: bool,
     output_budget: OutputBudget,
 }
 
 enum DecoderState {
-    // Owns a live context ready for more compressed input.
     Reading(DecompressionContext),
-    // The frame is complete and the decoder holds no context.
     Complete,
-    // Temporary during a push and terminal after an error.
-    Unavailable,
 }
 
 impl Decoder {
@@ -32,7 +31,7 @@ impl Decoder {
     /// Returns [`ContextAllocationError`] if the native allocation fails.
     pub fn new() -> Result<Self, ContextAllocationError> {
         Ok(Self {
-            state: DecoderState::Reading(DecompressionContext::new()?),
+            state: Some(DecoderState::Reading(DecompressionContext::new()?)),
             split_first_input: false,
             output_budget: OutputBudget::new(),
         })
@@ -50,7 +49,7 @@ impl Decoder {
             DecompressionContext::new().map_err(DictionaryError::ContextAllocation)?;
         context.load_dictionary(bytes)?;
         Ok(Self {
-            state: DecoderState::Reading(context),
+            state: Some(DecoderState::Reading(context)),
             split_first_input: false,
             output_budget: OutputBudget::new(),
         })
@@ -88,7 +87,7 @@ impl Decoder {
                 .map_err(WindowLimitError::Dictionary)?;
         }
         Ok(Self {
-            state: DecoderState::Reading(context),
+            state: Some(DecoderState::Reading(context)),
             split_first_input: true,
             output_budget: OutputBudget::new(),
         })
@@ -104,7 +103,7 @@ impl Decoder {
     /// appended more than `max_bytes`, or [`DecodeError::ContextUnavailable`]
     /// after an earlier decoding error. An error consumes the decoder.
     pub fn with_output_limit(mut self, max_bytes: u64) -> Result<Self, DecodeError> {
-        if matches!(self.state, DecoderState::Unavailable) {
+        if self.state.is_none() {
             return Err(DecodeError::ContextUnavailable);
         }
         OutputBudget::check_limit(self.output_budget.written, Some(max_bytes))?;
@@ -120,38 +119,56 @@ impl Decoder {
     /// failure, or an unavailable decoder. Start again with a fresh decoder
     /// after an error.
     /// Bytes decoded before the error remain in `output`.
-    pub fn push(&mut self, mut input: &[u8], output: &mut Vec<u8>) -> Result<(), DecodeError> {
+    pub fn push(&mut self, input: &[u8], output: &mut Vec<u8>) -> Result<(), DecodeError> {
+        self.push_with_scratch(input, output, &mut [0; OUTPUT_BUFFER_SIZE])
+    }
+
+    fn push_with_scratch(
+        &mut self,
+        mut input: &[u8],
+        output: &mut Vec<u8>,
+        scratch: &mut [u8],
+    ) -> Result<(), DecodeError> {
         if input.is_empty() {
-            return match self.state {
-                DecoderState::Unavailable => Err(DecodeError::ContextUnavailable),
-                _ => Ok(()),
-            };
+            return self
+                .state
+                .as_ref()
+                .map(|_| ())
+                .ok_or(DecodeError::ContextUnavailable);
         }
 
-        // Keep the context local until every fallible step in this call succeeds.
-        let mut context = match mem::replace(&mut self.state, DecoderState::Unavailable) {
-            DecoderState::Reading(context) => context,
-            DecoderState::Complete => return Err(DecodeError::TrailingData),
-            DecoderState::Unavailable => return Err(DecodeError::ContextUnavailable),
-        };
-
-        if mem::take(&mut self.split_first_input) && input.len() > FRAME_MAGIC_SIZE {
-            // Completing the header in a later native call forces the buffered
-            // path, where Zstd checks its configured window limit.
-            let (prefix, rest) = input.split_at(FRAME_MAGIC_SIZE);
-            if let FrameProgress::Complete =
-                decode_available(&mut context, prefix, output, &mut self.output_budget)?
-            {
+        run_chunk(&mut self.state, DecodeError::ContextUnavailable, |state| {
+            let DecoderState::Reading(mut context) = state else {
                 return Err(DecodeError::TrailingData);
-            }
-            input = rest;
-        }
+            };
 
-        self.state = match decode_available(&mut context, input, output, &mut self.output_budget)? {
-            FrameProgress::NeedsInput => DecoderState::Reading(context),
-            FrameProgress::Complete => DecoderState::Complete,
-        };
-        Ok(())
+            if mem::take(&mut self.split_first_input) && input.len() > FRAME_MAGIC_SIZE {
+                // Completing the header in a later native call forces the buffered
+                // path, where Zstd checks its configured window limit.
+                let (prefix, rest) = input.split_at(FRAME_MAGIC_SIZE);
+                if let FrameProgress::Complete = decode_available(
+                    &mut context,
+                    prefix,
+                    output,
+                    &mut self.output_budget,
+                    scratch,
+                )? {
+                    return Err(DecodeError::TrailingData);
+                }
+                input = rest;
+            }
+
+            match decode_available(
+                &mut context,
+                input,
+                output,
+                &mut self.output_budget,
+                scratch,
+            )? {
+                FrameProgress::NeedsInput => Ok(DecoderState::Reading(context)),
+                FrameProgress::Complete => Ok(DecoderState::Complete),
+            }
+        })
     }
 
     /// Declares EOF, drains available output, and checks for a complete frame.
@@ -161,16 +178,25 @@ impl Decoder {
     /// Returns [`DecodeError::TruncatedFrame`] if the frame still needs input
     /// after draining. It also returns an error if the output cap is exceeded,
     /// Zstd reports an error, or the decoder is unavailable.
-    pub fn finish(mut self, output: &mut Vec<u8>) -> Result<(), DecodeError> {
+    pub fn finish(self, output: &mut Vec<u8>) -> Result<(), DecodeError> {
+        self.finish_with_scratch(output, &mut [0; OUTPUT_BUFFER_SIZE])
+    }
+
+    fn finish_with_scratch(
+        mut self,
+        output: &mut Vec<u8>,
+        scratch: &mut [u8],
+    ) -> Result<(), DecodeError> {
         match self.state {
-            DecoderState::Reading(mut context) => {
-                match decode_available(&mut context, &[], output, &mut self.output_budget)? {
+            Some(DecoderState::Reading(mut context)) => {
+                match decode_available(&mut context, &[], output, &mut self.output_budget, scratch)?
+                {
                     FrameProgress::NeedsInput => Err(DecodeError::TruncatedFrame),
                     FrameProgress::Complete => Ok(()),
                 }
             }
-            DecoderState::Complete => Ok(()),
-            DecoderState::Unavailable => Err(DecodeError::ContextUnavailable),
+            Some(DecoderState::Complete) => Ok(()),
+            None => Err(DecodeError::ContextUnavailable),
         }
     }
 }
@@ -235,12 +261,15 @@ fn decode_available(
     mut input: &[u8],
     output: &mut Vec<u8>,
     output_budget: &mut OutputBudget,
+    scratch: &mut [u8],
 ) -> Result<FrameProgress, DecodeError> {
-    let mut scratch = [0; OUTPUT_BUFFER_SIZE];
+    assert!(!scratch.is_empty(), "decompression scratch buffer is empty");
     loop {
-        let progress = decompress_step(context, input, &mut scratch)?;
-        output_budget.append(&scratch[..progress.written], output)?;
-        input = &input[progress.consumed..];
+        let progress = decompress_step(context, input, scratch)?;
+        let consumed = progress.buffers.remaining_input.start;
+        let written = &scratch[progress.buffers.written_output];
+        output_budget.append(written, output)?;
+        input = &input[progress.buffers.remaining_input];
 
         if progress.complete {
             return if input.is_empty() {
@@ -250,25 +279,24 @@ fn decode_available(
             };
         }
         // With room left in scratch, Zstd delivered all output available so far.
-        if input.is_empty() && progress.written < scratch.len() {
+        if input.is_empty() && written.len() < scratch.len() {
             return Ok(FrameProgress::NeedsInput);
         }
-        if progress.consumed == 0 && progress.written == 0 {
+        if consumed == 0 && written.is_empty() {
             return Err(DecodeError::InvalidProgress);
         }
     }
 }
 
 struct Progress {
-    consumed: usize,
-    written: usize,
+    buffers: BufferRanges,
     complete: bool,
 }
 
 fn decompress_step(
     context: &mut DecompressionContext,
     input: &[u8],
-    output: &mut [u8; OUTPUT_BUFFER_SIZE],
+    output: &mut [u8],
 ) -> Result<Progress, DecodeError> {
     // For a zero-byte call, give C a real address for its pointer differences.
     let empty_input = 0u8;
@@ -303,12 +331,10 @@ fn decompress_step(
         }
         return Err(DecodeError::Zstd(result));
     }
-    if source.pos > input.len() || destination.pos > output.len() {
-        return Err(DecodeError::InvalidProgress);
-    }
+    let buffers = BufferRanges::checked(input.len(), source.pos, output.len(), destination.pos)
+        .ok_or(DecodeError::InvalidProgress)?;
     Ok(Progress {
-        consumed: source.pos,
-        written: destination.pos,
+        buffers,
         complete: result == 0,
     })
 }

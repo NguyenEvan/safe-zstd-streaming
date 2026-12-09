@@ -3,6 +3,9 @@ name = "zstd-streaming"
 version = "0.1.0"
 edition = "2024"
 
+[dependencies]
+vstd = "=0.0.0-2026-10-25-0158"
+
 [features]
 compile-fail = []
 
