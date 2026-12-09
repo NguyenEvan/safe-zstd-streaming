@@ -1,6 +1,6 @@
 mod support;
 
-use zstd_streaming::{DecodeError, Decoder, Encoder};
+use zstd_streaming::{DecodeError, Decoder, Encoder, WindowLimitError};
 
 // Checks recovery across small input chunks and repeated output-buffer fills.
 #[test]
@@ -117,6 +117,67 @@ fn bytes_in_a_later_chunk_are_trailing_data() {
         decoder.finish(&mut output),
         Err(DecodeError::ContextUnavailable)
     ));
+}
+
+// Checks that an oversized header is rejected before output for whole and split input.
+#[test]
+fn a_window_above_the_limit_retires_the_decoder_regardless_of_chunking() {
+    let (frame, _) = frame_with_two_kib_window();
+    for split_at in [0, 2, 4, 5] {
+        let (prefix, rest) = frame.split_at(split_at);
+        let mut decoder = Decoder::with_window_log_max(10, None).expect("set 1 KiB limit");
+        let mut output = b"prefix".to_vec();
+        decoder
+            .push(prefix, &mut output)
+            .expect("accept incomplete header");
+        assert!(matches!(
+            decoder.push(rest, &mut output),
+            Err(DecodeError::WindowTooLarge)
+        ));
+        assert_eq!(output, b"prefix");
+        assert!(matches!(
+            decoder.push(&frame, &mut output),
+            Err(DecodeError::ContextUnavailable)
+        ));
+    }
+}
+
+// Checks that a frame at the exact limit decodes, and that zero selects Zstd's default.
+#[test]
+fn a_window_at_the_limit_is_accepted() {
+    let (frame, input) = frame_with_two_kib_window();
+    for window_log_max in [11, 0] {
+        let mut decoder = Decoder::with_window_log_max(window_log_max, None).expect("set limit");
+        let mut output = Vec::new();
+        decoder
+            .push(&frame, &mut output)
+            .expect("decode allowed frame");
+        decoder.finish(&mut output).expect("finish allowed frame");
+        assert_eq!(output, input);
+    }
+}
+
+// Checks that Zstd rejects unsupported exponents during decoder setup.
+#[test]
+fn an_invalid_window_log_is_rejected_at_construction() {
+    for invalid in [-1, 9, i32::MAX] {
+        assert!(matches!(
+            Decoder::with_window_log_max(invalid, None),
+            Err(WindowLimitError::InvalidWindowLog(log)) if log == invalid
+        ));
+    }
+}
+
+fn frame_with_two_kib_window() -> (Vec<u8>, [u8; 256]) {
+    let input = [b'a'; 256];
+    // Magic, descriptor for a two-byte content size, 2 KiB window, and content
+    // size 256 (stored as size minus 256). The whole output fits in scratch, so
+    // Zstd could take the single-pass shortcut if it received the whole frame.
+    let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x40, 0x08, 0x00, 0x00];
+    // Last raw block, 256 bytes. The three-byte block header is little-endian.
+    frame.extend_from_slice(&[0x01, 0x08, 0x00]);
+    frame.extend_from_slice(&input);
+    (frame, input)
 }
 
 fn encode(input: &[u8]) -> Vec<u8> {

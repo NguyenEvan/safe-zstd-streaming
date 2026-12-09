@@ -7,7 +7,7 @@ mod decoder;
 mod dictionary;
 #[path = "encoder.rs"]
 mod encoder;
-pub use decoder::{DecodeError, Decoder};
+pub use decoder::{DecodeError, Decoder, WindowLimitError};
 pub use dictionary::{CompressionDictionary, DictionaryError};
 pub use encoder::{EncodeError, Encoder};
 

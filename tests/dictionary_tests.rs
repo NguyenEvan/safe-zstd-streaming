@@ -1,4 +1,6 @@
-use zstd_streaming::{CompressionDictionary, DecodeError, Decoder, DictionaryError, Encoder};
+use zstd_streaming::{
+    CompressionDictionary, DecodeError, Decoder, DictionaryError, Encoder, WindowLimitError,
+};
 
 // Trained from synthetic request logs with zstd --train --maxdict=1024 --dictID=44123.
 const FORMATTED_DICTIONARY: &[u8] = include_bytes!("data/sample-logs.dict");
@@ -82,6 +84,31 @@ fn a_truncated_formatted_dictionary_is_rejected_during_setup() {
         Decoder::with_dictionary(header_only),
         Err(DictionaryError::SetupFailed(_))
     ));
+    assert!(matches!(
+        Decoder::with_window_log_max(27, Some(header_only)),
+        Err(WindowLimitError::Dictionary(DictionaryError::SetupFailed(
+            _
+        )))
+    ));
+}
+
+// Checks that one decoder can enforce a window limit and use a supplied dictionary.
+#[test]
+fn a_window_limited_decoder_can_decode_with_a_dictionary() {
+    let dictionary =
+        CompressionDictionary::new(FORMATTED_DICTIONARY).expect("prepare formatted dictionary");
+    let input = b"INFO request_id=7 status=200 path=/health latency_ms=8 region=us-east\n";
+    let frame = encode(input, &dictionary);
+    let mut decoder = Decoder::with_window_log_max(27, Some(FORMATTED_DICTIONARY))
+        .expect("set limit and load dictionary");
+    let mut output = Vec::new();
+    decoder
+        .push(&frame, &mut output)
+        .expect("decode dictionary frame");
+    decoder
+        .finish(&mut output)
+        .expect("finish dictionary frame");
+    assert_eq!(output, input);
 }
 
 fn encode(input: &[u8], dictionary: &CompressionDictionary) -> Vec<u8> {
