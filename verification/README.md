@@ -29,9 +29,10 @@ verus --crate-type=lib src/context_slot.rs --no-cheating
 
 The four Rust-only tests pass normally and under Miri 0.1.0 on nightly `3839a756d1`. They use the production buffer range check and the same `run_chunk` function as the encoder and decoder. A test owner records exactly one drop when the operation unwinds. An error and an unwind both leave the slot empty and block retries. The harness has no C code.
 
-In Ubuntu WSL, with Kani installed, run from the same project root.
+In Ubuntu WSL, run from the project root. The first line adds the Rustup-installed commands to this shell's `PATH`.
 
-```sh
+```bash
+source ~/.cargo/env
 cargo kani --manifest-path verification/Cargo.toml --tests --harness native_positions_produce_in_bounds_ranges --target-dir target/verification-kani --output-format terse
 ```
 
