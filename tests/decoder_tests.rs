@@ -1,0 +1,128 @@
+mod support;
+
+use zstd_streaming::{DecodeError, Decoder, Encoder};
+
+// Checks recovery across small input chunks and repeated output-buffer fills.
+#[test]
+fn a_frame_round_trips_across_input_chunk_sizes() {
+    let input = b"request_id=42 status=200\n".repeat(14_000);
+    let frame = encode(&input);
+
+    for chunk_size in [1, 17, 4096] {
+        let mut decoder = Decoder::new().expect("allocate decoder");
+        let mut output = Vec::new();
+        for chunk in frame.chunks(chunk_size) {
+            decoder
+                .push(chunk, &mut output)
+                .expect("decode frame chunk");
+        }
+        decoder.finish(&mut output).expect("finish decoding frame");
+        assert_eq!(output, input, "input chunk size {chunk_size}");
+    }
+}
+
+// Checks that the decoder reads a frame with a checksum from the official CLI.
+#[test]
+#[ignore = "requires the official zstd CLI on PATH"]
+fn decodes_a_frame_produced_by_the_zstd_cli() {
+    let input: Vec<u8> = (0..132 * 1024).map(|i| (i % 251) as u8).collect();
+    let frame = support::run_zstd(&["--check"], &input);
+    let mut decoder = Decoder::new().expect("allocate decoder");
+    let mut output = Vec::new();
+    for chunk in frame.chunks(23) {
+        decoder
+            .push(chunk, &mut output)
+            .expect("decode CLI frame chunk");
+    }
+    decoder
+        .finish(&mut output)
+        .expect("finish decoding CLI frame");
+    assert_eq!(output, input);
+}
+
+// Checks that a valid empty frame still completes and preserves prior output.
+#[test]
+fn an_empty_frame_completes_without_appending_bytes() {
+    let frame = encode(&[]);
+    let mut decoder = Decoder::new().expect("allocate decoder");
+    let mut output = b"prefix".to_vec();
+    decoder
+        .push(&[], &mut output)
+        .expect("empty chunk before frame");
+    decoder
+        .push(&frame, &mut output)
+        .expect("decode empty frame");
+    decoder
+        .push(&[], &mut output)
+        .expect("empty chunk after frame");
+    decoder.finish(&mut output).expect("finish empty frame");
+    assert_eq!(output, b"prefix");
+}
+
+// Checks that a partial chunk can succeed, and EOF then reports a missing frame end.
+#[test]
+fn an_incomplete_frame_reports_truncation_at_eof() {
+    let frame = encode(b"content whose frame ends early");
+    let mut decoder = Decoder::new().expect("allocate decoder");
+    let mut output = Vec::new();
+    decoder
+        .push(&frame[..frame.len() - 1], &mut output)
+        .expect("decode partial chunk");
+    assert!(matches!(
+        decoder.finish(&mut output),
+        Err(DecodeError::TruncatedFrame)
+    ));
+}
+
+// Checks that EOF before any frame is different from decoding a valid empty frame.
+#[test]
+fn eof_without_input_reports_truncation() {
+    let decoder = Decoder::new().expect("allocate decoder");
+    assert!(matches!(
+        decoder.finish(&mut Vec::new()),
+        Err(DecodeError::TruncatedFrame)
+    ));
+}
+
+// Checks that remaining bytes in a chunk are rejected at the first frame boundary.
+#[test]
+fn a_second_frame_in_the_same_chunk_is_trailing_data() {
+    let mut frames = encode(b"first frame");
+    frames.extend_from_slice(&encode(b"second frame"));
+
+    let mut decoder = Decoder::new().expect("allocate decoder");
+    let mut output = Vec::new();
+    assert!(matches!(
+        decoder.push(&frames, &mut output),
+        Err(DecodeError::TrailingData)
+    ));
+    assert_eq!(output, b"first frame");
+}
+
+// Checks that a completed decoder rejects nonempty later chunks and stays unavailable.
+#[test]
+fn bytes_in_a_later_chunk_are_trailing_data() {
+    let frame = encode(b"first frame");
+    let mut decoder = Decoder::new().expect("allocate decoder");
+    let mut output = Vec::new();
+    decoder
+        .push(&frame, &mut output)
+        .expect("decode first frame");
+    assert!(matches!(
+        decoder.push(b"trailing", &mut output),
+        Err(DecodeError::TrailingData)
+    ));
+    assert_eq!(output, b"first frame");
+    assert!(matches!(
+        decoder.finish(&mut output),
+        Err(DecodeError::ContextUnavailable)
+    ));
+}
+
+fn encode(input: &[u8]) -> Vec<u8> {
+    let mut encoder = Encoder::new().expect("allocate encoder");
+    let mut frame = Vec::new();
+    encoder.push(input, &mut frame).expect("encode input");
+    encoder.finish(&mut frame).expect("finish encoding");
+    frame
+}

@@ -1,8 +1,11 @@
 use crate::ffi;
 use std::{error::Error, fmt, ptr::NonNull};
 
+#[path = "decoder.rs"]
+mod decoder;
 #[path = "encoder.rs"]
 mod encoder;
+pub use decoder::{DecodeError, Decoder};
 pub use encoder::{EncodeError, Encoder};
 
 /// Owns one native Zstd compression context (`ZSTD_CCtx`).
@@ -33,13 +36,36 @@ impl Drop for CompressionContext {
     }
 }
 
-/// Zstd could not allocate a compression context.
+/// Owns one native Zstd decompression context (`ZSTD_DCtx`).
+struct DecompressionContext {
+    context_ptr: NonNull<ffi::ZSTD_DCtx>,
+}
+
+impl DecompressionContext {
+    fn new() -> Result<Self, ContextAllocationError> {
+        // SAFETY: ZSTD_createDCtx takes no arguments and returns either a fresh
+        // context initialized for decompression or a null pointer.
+        let raw_context = unsafe { ffi::ZSTD_createDCtx() };
+        let context_ptr = NonNull::new(raw_context).ok_or(ContextAllocationError)?;
+        Ok(Self { context_ptr })
+    }
+}
+
+impl Drop for DecompressionContext {
+    fn drop(&mut self) {
+        // SAFETY: This is the live heap allocation returned by ZSTD_createDCtx.
+        // This Rust value is its sole owner, even after a streaming error.
+        unsafe { ffi::ZSTD_freeDCtx(self.context_ptr.as_ptr()) };
+    }
+}
+
+/// Zstd could not allocate a context.
 #[derive(Debug)]
 pub struct ContextAllocationError;
 
 impl fmt::Display for ContextAllocationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Zstd could not allocate a compression context")
+        f.write_str("Zstd could not allocate a context")
     }
 }
 

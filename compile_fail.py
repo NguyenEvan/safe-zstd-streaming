@@ -28,7 +28,7 @@ def check_example(example: str) -> bool:
 
 
 def main() -> int:
-    examples = ("cf_drop_moved_encoder", "cf_push_after_finish")
+    examples = ("cf_drop_moved_encoder", "cf_push_after_finish", "cf_push_after_decoder_finish")
     results = [check_example(example) for example in examples]
     return 0 if all(results) else 1
 

@@ -1,6 +1,5 @@
-use std::io::Write;
-use std::process::{Command, Stdio};
-use std::thread;
+mod support;
+
 use zstd_streaming::Encoder;
 
 // Checks that moving an encoder lets the new owner drop its native context.
@@ -43,7 +42,7 @@ fn three_log_chunks_round_trip_through_zstd_cli() {
             .expect("compress log chunk");
     }
     encoder.finish(&mut compressed).expect("finish log frame");
-    assert_eq!(decode_with_cli(&compressed), log);
+    assert_eq!(support::run_zstd(&["-d"], &compressed), log);
 }
 
 // Checks that repeated scratch-buffer fills during both push and finish preserve every byte.
@@ -73,29 +72,5 @@ fn large_input_round_trips_across_multiple_output_buffers() {
     // Each operation wrote more than one 4 KiB scratch buffer can hold.
     assert!(bytes_before_finish > 4 * 1024);
     assert!(compressed.len() - bytes_before_finish > 4 * 1024);
-    assert_eq!(decode_with_cli(&compressed), input);
-}
-
-fn decode_with_cli(compressed: &[u8]) -> Vec<u8> {
-    let mut child = Command::new("zstd")
-        .args(["-q", "-d", "-c"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start the official zstd CLI");
-    let mut stdin = child.stdin.take().expect("open zstd stdin");
-
-    thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.write_all(compressed));
-        let result = child.wait_with_output().expect("read zstd CLI output");
-        let write_result = writer.join().expect("join zstd stdin writer");
-        assert!(
-            result.status.success(),
-            "zstd failed to decode the frame: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        write_result.expect("write compressed frame to zstd CLI");
-        result.stdout
-    })
+    assert_eq!(support::run_zstd(&["-d"], &compressed), input);
 }

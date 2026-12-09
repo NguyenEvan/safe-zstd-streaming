@@ -23,6 +23,9 @@ fn main() {
         .allowlist_function("ZSTD_createCCtx")
         .allowlist_function("ZSTD_freeCCtx")
         .allowlist_function("ZSTD_compressStream2")
+        .allowlist_function("ZSTD_createDCtx")
+        .allowlist_function("ZSTD_freeDCtx")
+        .allowlist_function("ZSTD_decompressStream")
         .allowlist_function("ZSTD_isError")
         // Used by the native error-recovery test.
         .allowlist_function("ZSTD_CCtx_setPledgedSrcSize")
