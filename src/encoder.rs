@@ -1,0 +1,161 @@
+use super::{CompressionContext, ContextAllocationError};
+use crate::ffi;
+use std::{error::Error, fmt, ptr};
+
+const OUTPUT_BUFFER_SIZE: usize = 4096;
+
+/// Streams input into a single Zstd frame using the default compression settings.
+///
+/// Call [`Self::finish`] to write the end of the frame. Dropping an active encoder
+/// abandons its frame and releases the native context.
+pub struct Encoder {
+    context: Option<CompressionContext>,
+}
+
+impl Encoder {
+    /// Creates an encoder with a fresh compression context.
+    ///
+    /// # Errors
+    /// Returns [`ContextAllocationError`] if the native allocation fails.
+    pub fn new() -> Result<Self, ContextAllocationError> {
+        Ok(Self {
+            context: Some(CompressionContext::new()?),
+        })
+    }
+
+    /// Consumes the entire input chunk and appends any produced bytes to `output`.
+    /// Zstd may buffer data for a later chunk or for [`Self::finish`]. Append all
+    /// output from this encoder in order to assemble its frame.
+    ///
+    /// # Errors
+    /// An error retires the context. Bytes already appended may be part of an
+    /// incomplete frame.
+    pub fn push(&mut self, mut input: &[u8], output: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let mut context = self.context.take().ok_or(EncodeError::ContextUnavailable)?;
+        let mut scratch = [0; OUTPUT_BUFFER_SIZE];
+
+        while !input.is_empty() {
+            let progress = compress_step(
+                &mut context,
+                input,
+                &mut scratch,
+                ffi::ZSTD_EndDirective_ZSTD_e_continue,
+            )?;
+            if progress.consumed == 0 && progress.written == 0 {
+                return Err(EncodeError::InvalidProgress);
+            }
+            output.extend_from_slice(&scratch[..progress.written]);
+            input = &input[progress.consumed..];
+        }
+
+        self.context = Some(context);
+        Ok(())
+    }
+
+    /// Appends all remaining bytes, completes the frame, and consumes the encoder.
+    ///
+    /// # Errors
+    /// Returns an error if the context is unavailable or Zstd cannot finish the
+    /// frame. Bytes already appended may be part of an incomplete frame.
+    pub fn finish(self, output: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let mut context = self.context.ok_or(EncodeError::ContextUnavailable)?;
+        let mut scratch = [0; OUTPUT_BUFFER_SIZE];
+
+        loop {
+            let progress = compress_step(
+                &mut context,
+                &[],
+                &mut scratch,
+                ffi::ZSTD_EndDirective_ZSTD_e_end,
+            )?;
+            output.extend_from_slice(&scratch[..progress.written]);
+            if progress.pending == 0 {
+                return Ok(());
+            }
+            if progress.written == 0 {
+                return Err(EncodeError::InvalidProgress);
+            }
+        }
+    }
+}
+
+struct Progress {
+    consumed: usize,
+    written: usize,
+    pending: usize,
+}
+
+fn compress_step(
+    context: &mut CompressionContext,
+    input: &[u8],
+    output: &mut [u8; OUTPUT_BUFFER_SIZE],
+    directive: ffi::ZSTD_EndDirective,
+) -> Result<Progress, EncodeError> {
+    let mut source = ffi::ZSTD_inBuffer {
+        src: if input.is_empty() {
+            ptr::null()
+        } else {
+            input.as_ptr().cast()
+        },
+        size: input.len(),
+        pos: 0,
+    };
+    let mut destination = ffi::ZSTD_outBuffer {
+        dst: output.as_mut_ptr().cast(),
+        size: output.len(),
+        pos: 0,
+    };
+
+    // SAFETY: The context is live and exclusively borrowed. Its owner reaches this
+    // call only after successful preceding steps. The callers use continue or end,
+    // and finish repeats end until completion. The descriptors start at zero and
+    // describe disjoint, valid slices for the duration of this blocking call.
+    // Zstd accepts a null source for empty input in its default buffered mode.
+    let pending = unsafe {
+        ffi::ZSTD_compressStream2(
+            context.context_ptr.as_ptr(),
+            &mut destination,
+            &mut source,
+            directive,
+        )
+    };
+    // SAFETY: ZSTD_isError accepts the size_t returned by ZSTD_compressStream2.
+    if unsafe { ffi::ZSTD_isError(pending) } != 0 {
+        return Err(EncodeError::Zstd(pending));
+    }
+    if source.pos > input.len() || destination.pos > output.len() {
+        return Err(EncodeError::InvalidProgress);
+    }
+    Ok(Progress {
+        consumed: source.pos,
+        written: destination.pos,
+        pending,
+    })
+}
+
+/// An error while writing a Zstd frame.
+#[derive(Debug)]
+pub enum EncodeError {
+    /// An earlier operation retired this encoder's context.
+    ContextUnavailable,
+    /// Zstd returned an error code from a streaming call.
+    Zstd(usize),
+    /// Zstd reported invalid buffer positions or failed to make forward progress.
+    InvalidProgress,
+}
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ContextUnavailable => f.write_str("the encoder context is unavailable"),
+            Self::Zstd(code) => write!(f, "Zstd streaming compression failed (code {code})"),
+            Self::InvalidProgress => f.write_str("Zstd reported invalid streaming progress"),
+        }
+    }
+}
+
+impl Error for EncodeError {}
+
+#[cfg(test)]
+#[path = "encoder_unit_tests.rs"]
+mod tests;

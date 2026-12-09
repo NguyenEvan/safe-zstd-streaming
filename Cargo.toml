@@ -2,3 +2,18 @@
 name = "zstd-streaming"
 version = "0.1.0"
 edition = "2024"
+
+[features]
+compile-fail = []
+
+[[example]]
+name = "cf_drop_moved_encoder"
+required-features = ["compile-fail"]
+
+[[example]]
+name = "cf_push_after_finish"
+required-features = ["compile-fail"]
+
+[build-dependencies]
+bindgen = "0.73.2"
+cmake = "0.1.58"
