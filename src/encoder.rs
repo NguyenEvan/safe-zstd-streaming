@@ -1,4 +1,5 @@
-use super::{CompressionContext, ContextAllocationError};
+use super::dictionary::check_setup_result;
+use super::{CompressionContext, CompressionDictionary, ContextAllocationError, DictionaryError};
 use crate::ffi;
 use std::{error::Error, fmt, ptr};
 
@@ -8,8 +9,8 @@ const OUTPUT_BUFFER_SIZE: usize = 4096;
 ///
 /// Call [`Self::finish`] to write the end of the frame. Dropping an active encoder
 /// abandons its frame and releases the native context.
-pub struct Encoder {
-    context: Option<CompressionContext>,
+pub struct Encoder<D = ()> {
+    context: Option<CompressionContext<D>>,
 }
 
 impl Encoder {
@@ -19,10 +20,34 @@ impl Encoder {
     /// Returns [`ContextAllocationError`] if the native allocation fails.
     pub fn new() -> Result<Self, ContextAllocationError> {
         Ok(Self {
-            context: Some(CompressionContext::new()?),
+            context: Some(CompressionContext::new(())?),
         })
     }
 
+    /// Creates an encoder that borrows a prepared compression dictionary.
+    /// Keep the dictionary alive until the encoder is finished or dropped.
+    /// Supply matching dictionary bytes when decoding the resulting frame.
+    ///
+    /// # Errors
+    /// Returns [`DictionaryError`] if allocating the context or attaching the
+    /// dictionary fails.
+    pub fn with_dictionary(
+        dictionary: &CompressionDictionary,
+    ) -> Result<Encoder<&CompressionDictionary>, DictionaryError> {
+        let context =
+            CompressionContext::new(dictionary).map_err(DictionaryError::ContextAllocation)?;
+        // SAFETY: The context is fresh and stores a borrow of the exact
+        // dictionary whose pointer C will retain. The borrow covers cleanup.
+        let result =
+            unsafe { ffi::ZSTD_CCtx_refCDict(context.context_ptr.as_ptr(), dictionary.as_ptr()) };
+        check_setup_result(result)?;
+        Ok(Encoder {
+            context: Some(context),
+        })
+    }
+}
+
+impl<D> Encoder<D> {
     /// Consumes the entire input chunk and appends any produced bytes to `output`.
     /// Zstd may buffer data for a later chunk or for [`Self::finish`]. Append all
     /// output from this encoder in order to assemble its frame.
@@ -85,8 +110,8 @@ struct Progress {
     pending: usize,
 }
 
-fn compress_step(
-    context: &mut CompressionContext,
+fn compress_step<D>(
+    context: &mut CompressionContext<D>,
     input: &[u8],
     output: &mut [u8; OUTPUT_BUFFER_SIZE],
     directive: ffi::ZSTD_EndDirective,
@@ -110,6 +135,7 @@ fn compress_step(
     // call only after successful preceding steps. The callers use continue or end,
     // and finish repeats end until completion. The descriptors start at zero and
     // describe disjoint, valid slices for the duration of this blocking call.
+    // Any attached dictionary stays alive through the context's stored borrow.
     // Zstd accepts a null source for empty input in its default buffered mode.
     let pending = unsafe {
         ffi::ZSTD_compressStream2(

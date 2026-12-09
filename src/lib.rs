@@ -1,7 +1,10 @@
 //! A safe Rust interface to selected streaming operations in the Zstd C library.
 
 mod context;
-pub use context::{ContextAllocationError, DecodeError, Decoder, EncodeError, Encoder};
+pub use context::{
+    CompressionDictionary, ContextAllocationError, DecodeError, Decoder, DictionaryError,
+    EncodeError, Encoder,
+};
 
 #[allow(non_camel_case_types, non_upper_case_globals)] // Bindgen preserves C names.
 #[allow(dead_code)] // Includes test-only declarations and the full set of C enum values.

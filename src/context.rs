@@ -3,35 +3,43 @@ use std::{error::Error, fmt, ptr::NonNull};
 
 #[path = "decoder.rs"]
 mod decoder;
+#[path = "dictionary.rs"]
+mod dictionary;
 #[path = "encoder.rs"]
 mod encoder;
 pub use decoder::{DecodeError, Decoder};
+pub use dictionary::{CompressionDictionary, DictionaryError};
 pub use encoder::{EncodeError, Encoder};
 
 /// Owns one native Zstd compression context (`ZSTD_CCtx`).
-struct CompressionContext {
+struct CompressionContext<D> {
     context_ptr: NonNull<ffi::ZSTD_CCtx>,
+    // A dictionary-backed context holds its borrow through native cleanup.
+    _dictionary: D,
 }
 
-impl CompressionContext {
+impl<D> CompressionContext<D> {
     /// Allocates a compression context with Zstd's default settings.
     ///
     /// # Errors
     ///
     /// Returns [`ContextAllocationError`] if Zstd cannot allocate the context.
-    fn new() -> Result<Self, ContextAllocationError> {
+    fn new(dictionary: D) -> Result<Self, ContextAllocationError> {
         // SAFETY: ZSTD_createCCtx takes no arguments and gives the caller a fresh
         // context on success. A null pointer signals allocation failure.
         let raw_context = unsafe { ffi::ZSTD_createCCtx() };
         let context_ptr = NonNull::new(raw_context).ok_or(ContextAllocationError)?;
-        Ok(Self { context_ptr })
+        Ok(Self {
+            context_ptr,
+            _dictionary: dictionary,
+        })
     }
 }
 
-impl Drop for CompressionContext {
+impl<D> Drop for CompressionContext<D> {
     fn drop(&mut self) {
         // SAFETY: This is the live allocation returned by ZSTD_createCCtx. The
-        // Rust context is its sole owner, and moving it transfers that ownership.
+        // Rust context is its sole owner. Its dictionary borrow, if any, is live.
         unsafe { ffi::ZSTD_freeCCtx(self.context_ptr.as_ptr()) };
     }
 }

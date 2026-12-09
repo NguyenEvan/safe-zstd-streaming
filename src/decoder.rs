@@ -1,4 +1,5 @@
-use super::{ContextAllocationError, DecompressionContext};
+use super::dictionary::check_setup_result;
+use super::{ContextAllocationError, DecompressionContext, DictionaryError};
 use crate::ffi;
 use std::{error::Error, fmt, mem, ptr};
 
@@ -29,6 +30,31 @@ impl Decoder {
     pub fn new() -> Result<Self, ContextAllocationError> {
         Ok(Self {
             state: DecoderState::Reading(DecompressionContext::new()?),
+        })
+    }
+
+    /// Creates a decoder with a copy of the supplied dictionary bytes.
+    /// Supply the same bytes used to encode the frame. Zstd checks an advertised
+    /// dictionary ID when present, and the caller selects the matching dictionary.
+    ///
+    /// # Errors
+    /// Returns [`DictionaryError`] if allocating the context or loading the
+    /// dictionary fails.
+    pub fn with_dictionary(bytes: &[u8]) -> Result<Self, DictionaryError> {
+        let context = DecompressionContext::new().map_err(DictionaryError::ContextAllocation)?;
+        let source = if bytes.is_empty() {
+            ptr::null()
+        } else {
+            bytes.as_ptr().cast()
+        };
+        // SAFETY: The context is fresh and the slice is readable for this call.
+        // Zstd copies the bytes and accepts a null pointer for a zero-size dict.
+        let result = unsafe {
+            ffi::ZSTD_DCtx_loadDictionary(context.context_ptr.as_ptr(), source, bytes.len())
+        };
+        check_setup_result(result)?;
+        Ok(Self {
+            state: DecoderState::Reading(context),
         })
     }
 
